@@ -1,0 +1,13 @@
+# Rendered output (regenerable)
+*.html
+clutch_analysis_files/
+clutch_analysis_cache/
+
+# R
+.Rhistory
+.RData
+.Ruserdata
+.Rproj.user/
+
+# OS
+.DS_Store

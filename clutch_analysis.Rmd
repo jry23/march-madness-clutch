@@ -1,0 +1,446 @@
+---
+title: "Is Clutch Real? A Bayesian Look at NCAA Tournament Shooting"
+author: "Your Name"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    theme: flatly
+    toc: true
+    toc_float: true
+    code_folding: show
+    fig_width: 8
+    fig_height: 5
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  warning = FALSE,
+  cache = TRUE
+)
+```
+
+## Summary
+
+**Question.** How much of observed "clutch" shooting in the NCAA tournament reflects
+real player ability, versus noise from small samples?
+
+**Approach.** Beta-Binomial model. For each player, the clutch field-goal rate
+is shrunk toward a prior fit to non-clutch tournament shooting (empirical Bayes).
+The gap between raw clutch FG% and the posterior mean tells us how much the data
+moved our belief off the prior.
+
+**Finding.** (Fill in after running — but expect: most apparent clutch performance
+is indistinguishable from noise at tournament sample sizes. A player needs
+roughly [X] clutch attempts before the posterior meaningfully separates from
+the prior.)
+
+---
+
+## 1. Setup
+
+```{r libs}
+library(hoopR)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(knitr)
+library(stringr)
+
+# Reproducibility
+set.seed(42)
+
+# Parameters — change these to re-run for a different year / clutch definition
+TOURNEY_YEAR     <- 2024     # NCAA men's tournament year
+CLUTCH_SECS_LEFT <- 300      # last 5 minutes = 300 seconds
+CLUTCH_MARGIN    <- 5        # score margin <= 5
+MIN_CLUTCH_ATT   <- 3        # players with fewer than this many clutch FGA are excluded from plots
+```
+
+## 2. Data: tournament play-by-play
+
+hoopR wraps ESPN's college basketball play-by-play. We pull the full season's
+PBP, then filter to tournament games.
+
+> **Note on API stability.** hoopR's function names occasionally shift between
+> versions. If `load_mbb_pbp` errors, check the package docs —
+> `espn_mbb_pbp()` or `load_mbb_schedule()` may be the current equivalents.
+
+```{r load-pbp}
+# Full men's college basketball PBP for the season
+pbp <- load_mbb_pbp(seasons = TOURNEY_YEAR)
+
+# Tournament games have tournament_id populated in ESPN's schema.
+# Fallback: filter to March/April games with season_type == 3 (postseason).
+schedule <- load_mbb_schedule(seasons = TOURNEY_YEAR)
+
+tourney_game_ids <- schedule %>%
+  filter(
+    # ESPN season_type: 2 = regular, 3 = postseason
+    season_type == 3,
+    # NCAA tournament has specific notes / tournament_id fields;
+    # safest filter is by notes_headline matching "NCAA"
+    str_detect(tolower(notes_headline %||% ""), "ncaa") |
+      str_detect(tolower(tournament_id %||% ""), "ncaa") |
+      # final backup: month-based filter
+      (as.Date(date) >= as.Date(paste0(TOURNEY_YEAR, "-03-15")) &
+       as.Date(date) <= as.Date(paste0(TOURNEY_YEAR, "-04-10")))
+  ) %>%
+  pull(game_id) %>%
+  unique()
+
+message("Found ", length(tourney_game_ids), " tournament games")
+
+pbp_tourney <- pbp %>% filter(game_id %in% tourney_game_ids)
+nrow(pbp_tourney)
+```
+
+## 3. Identify clutch shot attempts
+
+Clutch = last 5 minutes of the second half (or any OT), score margin ≤ 5 going
+into the possession. We work only with field-goal attempts (made or missed)
+and ignore free throws — shooting percentages are the cleanest test of clutch
+since they're decisions under pressure.
+
+```{r filter-clutch}
+# Inspect what shot-related event types look like so we filter correctly.
+# ESPN uses type_text like "JumpShot", "ThreePointJumpShot", "LayUpShot", etc.
+# and `scoring_play` TRUE/FALSE for makes.
+shot_types <- pbp_tourney %>%
+  filter(shooting_play == TRUE) %>%
+  count(type_text, sort = TRUE)
+shot_types
+```
+
+```{r clutch-shots}
+# Build clutch shots table.
+# Time remaining logic: ESPN gives `clock_minutes` and `clock_seconds` plus
+# `period`. Men's college basketball is 2 x 20-min halves + 5-min OTs.
+clutch_shots <- pbp_tourney %>%
+  filter(shooting_play == TRUE) %>%
+  mutate(
+    secs_left_period = clock_minutes * 60 + clock_seconds,
+    # in 2nd half or any OT, and within last 5 minutes of that period
+    late_game = (period >= 2) & (secs_left_period <= CLUTCH_SECS_LEFT),
+    margin = abs(home_score - away_score),
+    is_clutch = late_game & (margin <= CLUTCH_MARGIN),
+    made = scoring_play == TRUE,
+    # Free-throw events also have shooting_play = TRUE in some schemas; drop them.
+    is_fga = !str_detect(tolower(type_text), "free throw")
+  ) %>%
+  filter(is_fga)
+
+# Sanity check
+clutch_shots %>%
+  summarise(
+    total_fga     = n(),
+    clutch_fga    = sum(is_clutch),
+    clutch_pct    = mean(is_clutch),
+    clutch_made   = sum(is_clutch & made),
+    overall_fg    = mean(made),
+    clutch_fg     = sum(is_clutch & made) / sum(is_clutch)
+  )
+```
+
+## 4. Per-player clutch and non-clutch rates
+
+The player field in ESPN PBP is usually `athlete_id_1` (the shooter). We also
+want their name, which lives on the athlete side — hoopR exposes this through
+`load_mbb_player_box` or inline via `participants_0_athlete_id` depending on
+version. Below uses whichever is available.
+
+```{r per-player}
+# Shooter ID + name. `athlete_id_1` is standard in recent hoopR versions.
+player_shots <- clutch_shots %>%
+  filter(!is.na(athlete_id_1)) %>%
+  mutate(
+    player_id = as.character(athlete_id_1),
+    player_name = coalesce(
+      # hoopR may expose one of these — try in order
+      as.character(text),          # event description often contains name
+      as.character(athlete_id_1)   # fallback to ID
+    )
+  )
+
+# Better: join to player box to get clean names
+player_box <- load_mbb_player_box(seasons = TOURNEY_YEAR) %>%
+  select(athlete_id, athlete_display_name) %>%
+  distinct() %>%
+  mutate(athlete_id = as.character(athlete_id))
+
+player_clutch <- player_shots %>%
+  group_by(player_id) %>%
+  summarise(
+    clutch_fga   = sum(is_clutch),
+    clutch_fgm   = sum(is_clutch & made),
+    nonclutch_fga = sum(!is_clutch),
+    nonclutch_fgm = sum(!is_clutch & made),
+    total_fga    = n(),
+    total_fgm    = sum(made),
+    .groups = "drop"
+  ) %>%
+  left_join(player_box, by = c("player_id" = "athlete_id")) %>%
+  mutate(
+    player_name       = coalesce(athlete_display_name, player_id),
+    clutch_fg_pct     = ifelse(clutch_fga > 0, clutch_fgm / clutch_fga, NA),
+    nonclutch_fg_pct  = ifelse(nonclutch_fga > 0, nonclutch_fgm / nonclutch_fga, NA),
+    overall_fg_pct    = total_fgm / total_fga
+  ) %>%
+  arrange(desc(clutch_fga))
+
+player_clutch %>%
+  select(player_name, clutch_fga, clutch_fgm, clutch_fg_pct,
+         nonclutch_fga, nonclutch_fg_pct) %>%
+  head(15) %>%
+  kable(digits = 3, caption = "Top 15 players by clutch FGA, 2024 NCAA tournament")
+```
+
+## 5. The prior: empirical Bayes on non-clutch shooting
+
+We fit a Beta(α, β) prior to the distribution of non-clutch FG% across players
+who took enough non-clutch shots to give a stable estimate. Method of moments
+on the empirical mean and variance gives us α and β.
+
+Why non-clutch only? The prior is meant to represent "a typical player's
+baseline shooting ability." If we include clutch attempts, we bake the very
+effect we're trying to measure into the prior.
+
+```{r fit-prior}
+# Players with enough non-clutch attempts for a stable rate
+prior_pool <- player_clutch %>%
+  filter(nonclutch_fga >= 10)
+
+mu <- mean(prior_pool$nonclutch_fg_pct, na.rm = TRUE)
+v  <- var(prior_pool$nonclutch_fg_pct, na.rm = TRUE)
+
+# Method of moments for Beta(alpha, beta)
+# mu = a / (a+b), v = ab / ((a+b)^2 (a+b+1))
+# => a + b = mu(1-mu)/v - 1
+ab_sum <- mu * (1 - mu) / v - 1
+alpha0 <- mu * ab_sum
+beta0  <- (1 - mu) * ab_sum
+
+cat(sprintf("Prior Beta(alpha = %.2f, beta = %.2f)\n", alpha0, beta0))
+cat(sprintf("Prior mean = %.3f, prior 'pseudo-attempts' = alpha+beta = %.1f\n",
+            alpha0 / (alpha0 + beta0), alpha0 + beta0))
+
+# Visualize the prior against observed non-clutch rates
+ggplot(prior_pool, aes(x = nonclutch_fg_pct)) +
+  geom_histogram(aes(y = after_stat(density)),
+                 bins = 25, fill = "grey70", color = "white") +
+  stat_function(fun = function(x) dbeta(x, alpha0, beta0),
+                color = "firebrick", linewidth = 1) +
+  labs(
+    title = "Empirical Bayes prior vs. observed non-clutch FG%",
+    subtitle = sprintf("Beta(%.1f, %.1f) fit by method of moments", alpha0, beta0),
+    x = "Non-clutch FG%", y = "Density"
+  ) +
+  theme_minimal()
+```
+
+## 6. Posterior clutch rates (the main result)
+
+Beta prior + Binomial likelihood → Beta posterior. For a player with `k` clutch
+makes in `n` clutch attempts:
+
+$$
+\text{posterior} = \text{Beta}(\alpha_0 + k,\ \beta_0 + n - k)
+$$
+
+Posterior mean = (α₀ + k) / (α₀ + β₀ + n). When n is small, this is essentially
+the prior mean. When n is large, it approaches k/n (the raw rate). The whole
+point of the exercise is to see *how much shrinkage happens* at realistic
+tournament sample sizes.
+
+```{r posterior}
+posterior_df <- player_clutch %>%
+  filter(clutch_fga >= MIN_CLUTCH_ATT) %>%
+  mutate(
+    post_alpha = alpha0 + clutch_fgm,
+    post_beta  = beta0 + clutch_fga - clutch_fgm,
+    post_mean  = post_alpha / (post_alpha + post_beta),
+    post_lo    = qbeta(0.05, post_alpha, post_beta),
+    post_hi    = qbeta(0.95, post_alpha, post_beta),
+    shrinkage  = clutch_fg_pct - post_mean  # + means raw > posterior (regressed down)
+  ) %>%
+  arrange(desc(post_mean))
+
+posterior_df %>%
+  select(player_name, clutch_fga, clutch_fgm, clutch_fg_pct,
+         post_mean, post_lo, post_hi) %>%
+  head(20) %>%
+  kable(digits = 3,
+        caption = "Top 20 posterior clutch FG% (shrunk toward prior)")
+```
+
+### The shrinkage plot — the key visualization
+
+```{r shrinkage-plot, fig.height=7}
+plot_df <- posterior_df %>%
+  # focus on players with at least a few clutch shots so the plot is readable
+  filter(clutch_fga >= 4) %>%
+  arrange(post_mean) %>%
+  mutate(player_name = factor(player_name, levels = player_name))
+
+ggplot(plot_df, aes(y = player_name)) +
+  # prior line
+  geom_vline(xintercept = alpha0 / (alpha0 + beta0),
+             linetype = "dashed", color = "grey40") +
+  # posterior 90% credible interval
+  geom_segment(aes(x = post_lo, xend = post_hi,
+                   y = player_name, yend = player_name),
+               color = "steelblue", linewidth = 1) +
+  # posterior mean
+  geom_point(aes(x = post_mean), color = "steelblue", size = 2.5) +
+  # raw clutch FG%
+  geom_point(aes(x = clutch_fg_pct), color = "firebrick", shape = 4, size = 2.5, stroke = 1.2) +
+  labs(
+    title = "Raw clutch FG% vs. posterior estimate",
+    subtitle = paste0("Red X = raw rate (k/n). Blue = posterior mean with 90% CI. ",
+                      "Dashed = prior mean."),
+    x = "FG%", y = NULL
+  ) +
+  theme_minimal() +
+  theme(axis.text.y = element_text(size = 8))
+```
+
+The distance between each red X and the blue point is the shrinkage. Players
+with few clutch attempts get pulled hardest toward the prior; players with
+many clutch attempts move the posterior further from the prior.
+
+### How much does clutch data actually move belief?
+
+```{r shrinkage-summary}
+posterior_df %>%
+  mutate(
+    abs_shrinkage = abs(shrinkage),
+    att_bucket = cut(clutch_fga,
+                     breaks = c(2, 4, 6, 10, Inf),
+                     labels = c("3-4", "5-6", "7-10", "11+"))
+  ) %>%
+  group_by(att_bucket) %>%
+  summarise(
+    n_players = n(),
+    mean_raw = mean(clutch_fg_pct),
+    mean_posterior = mean(post_mean),
+    mean_abs_shrinkage = mean(abs_shrinkage),
+    .groups = "drop"
+  ) %>%
+  kable(digits = 3,
+        caption = "Shrinkage by clutch-attempts bucket")
+```
+
+## 7. Is anyone "significantly" clutch?
+
+A player is distinguishable from the prior mean only if the prior mean falls
+outside their posterior credible interval. This is a stricter bar than raw FG%
+rankings would suggest.
+
+```{r distinguishable}
+prior_mean <- alpha0 / (alpha0 + beta0)
+
+posterior_df %>%
+  mutate(
+    above_prior = post_lo > prior_mean,
+    below_prior = post_hi < prior_mean,
+    distinguishable = above_prior | below_prior
+  ) %>%
+  summarise(
+    n_players = n(),
+    n_distinguishable = sum(distinguishable),
+    pct_distinguishable = mean(distinguishable)
+  ) %>%
+  kable(digits = 3,
+        caption = "How many players' clutch ability separates from the prior?")
+```
+
+## 8. Sensitivity to the clutch definition
+
+The results depend on how "clutch" is defined. We rerun with two alternative
+windows: final 3 minutes (tighter), and final 5 minutes with margin ≤ 10
+(looser). If the headline finding changes dramatically, the result was
+definition-dependent; if it's stable, the story is robust.
+
+```{r sensitivity}
+run_analysis <- function(shots_df, secs_left, margin_cap, label) {
+  tmp <- shots_df %>%
+    mutate(
+      secs_left_period = clock_minutes * 60 + clock_seconds,
+      late_game = (period >= 2) & (secs_left_period <= secs_left),
+      margin = abs(home_score - away_score),
+      is_clutch = late_game & (margin <= margin_cap)
+    ) %>%
+    filter(is_fga)
+
+  agg <- tmp %>%
+    filter(!is.na(athlete_id_1)) %>%
+    group_by(player_id = as.character(athlete_id_1)) %>%
+    summarise(
+      clutch_fga = sum(is_clutch),
+      clutch_fgm = sum(is_clutch & made),
+      .groups = "drop"
+    ) %>%
+    filter(clutch_fga >= MIN_CLUTCH_ATT) %>%
+    mutate(
+      post_mean = (alpha0 + clutch_fgm) / (alpha0 + beta0 + clutch_fga),
+      raw = clutch_fgm / clutch_fga
+    )
+
+  tibble(
+    definition = label,
+    n_players = nrow(agg),
+    median_clutch_fga = median(agg$clutch_fga),
+    mean_raw = mean(agg$raw),
+    mean_posterior = mean(agg$post_mean),
+    mean_abs_shrinkage = mean(abs(agg$raw - agg$post_mean))
+  )
+}
+
+# We need the shots dataframe pre-clutch-flag, so rebuild
+shots_base <- clutch_shots %>% filter(!is.na(athlete_id_1))
+
+bind_rows(
+  run_analysis(shots_base, 180, 5,  "Final 3 min, margin ≤ 5"),
+  run_analysis(shots_base, 300, 5,  "Final 5 min, margin ≤ 5 (main)"),
+  run_analysis(shots_base, 300, 10, "Final 5 min, margin ≤ 10")
+) %>%
+  kable(digits = 3, caption = "Sensitivity to clutch definition")
+```
+
+## 9. Limitations
+
+A few caveats worth stating explicitly:
+
+**Sample is one tournament.** Six rounds of basketball is not enough to measure
+a stable trait even in principle. A proper clutchness study would pool multiple
+seasons, which requires modeling player-season effects. This report is
+deliberately one-tournament to keep the story tight.
+
+**Empirical Bayes, not full Bayes.** We treat the prior parameters as fixed
+after fitting them, rather than putting a hyperprior on (α, β) and integrating
+them out. For a single-tournament sample this is fine; for pooled seasons you'd
+want a hierarchical model via `rstanarm` or `brms`.
+
+**Shot quality isn't controlled for.** A contested heave at the buzzer and a
+wide-open corner three both count as "one clutch FGA." Expected-FG% models
+(shot location, defender distance) would be the next level of rigor, but that
+data isn't in ESPN PBP.
+
+**Defender identity and lineup effects are ignored.** A player's clutch rate
+depends on who's guarding them.
+
+## 10. What this project is (and isn't)
+
+It's a demonstration of a specific statistical idea: that apparent "clutchness"
+at tournament sample sizes is largely consistent with noise once you shrink
+toward a sensible prior. It's not a claim that clutch ability doesn't exist —
+it's a claim about what we can learn from small samples.
+
+---
+
+### Session info
+
+```{r session, echo=FALSE}
+sessionInfo()
+```
