@@ -120,13 +120,13 @@ shot_types
 clutch_shots <- pbp_tourney %>%
   filter(shooting_play == TRUE) %>%
   mutate(
-    secs_left_period = clock_minutes * 60 + clock_seconds,
-    # in 2nd half or any OT, and within last 5 minutes of that period
-    late_game = (period >= 2) & (secs_left_period <= CLUTCH_SECS_LEFT),
+    secs_left_period = start_period_seconds_remaining,
+    # In 2nd half or any OT, last 5 minutes of that period
+    late_game = (period_number >= 2) & (secs_left_period <= CLUTCH_SECS_LEFT),
     margin = abs(home_score - away_score),
     is_clutch = late_game & (margin <= CLUTCH_MARGIN),
     made = scoring_play == TRUE,
-    # Free-throw events also have shooting_play = TRUE in some schemas; drop them.
+    # Free throws sometimes come through with shooting_play = TRUE
     is_fga = !str_detect(tolower(type_text), "free throw")
   ) %>%
   filter(is_fga)
@@ -166,8 +166,8 @@ player_shots <- clutch_shots %>%
 # Better: join to player box to get clean names
 player_box <- load_mbb_player_box(seasons = TOURNEY_YEAR) %>%
   select(athlete_id, athlete_display_name) %>%
-  distinct() %>%
-  mutate(athlete_id = as.character(athlete_id))
+  mutate(athlete_id = as.character(athlete_id)) %>%
+  distinct(athlete_id, .keep_all = TRUE)
 
 player_clutch <- player_shots %>%
   group_by(player_id) %>%
@@ -278,22 +278,25 @@ posterior_df %>%
 
 ```{r shrinkage-plot, fig.height=7}
 plot_df <- posterior_df %>%
-  # focus on players with at least a few clutch shots so the plot is readable
   filter(clutch_fga >= 4) %>%
   arrange(post_mean) %>%
-  mutate(player_name = factor(player_name, levels = player_name))
+  mutate(
+    # Guarantee uniqueness for the y-axis
+    player_label = if (anyDuplicated(player_name) > 0) {
+      make.unique(as.character(player_name))
+    } else {
+      as.character(player_name)
+    },
+    player_label = factor(player_label, levels = player_label)
+  )
 
-ggplot(plot_df, aes(y = player_name)) +
-  # prior line
+ggplot(plot_df, aes(y = player_label)) +
   geom_vline(xintercept = alpha0 / (alpha0 + beta0),
              linetype = "dashed", color = "grey40") +
-  # posterior 90% credible interval
   geom_segment(aes(x = post_lo, xend = post_hi,
-                   y = player_name, yend = player_name),
+                   y = player_label, yend = player_label),
                color = "steelblue", linewidth = 1) +
-  # posterior mean
   geom_point(aes(x = post_mean), color = "steelblue", size = 2.5) +
-  # raw clutch FG%
   geom_point(aes(x = clutch_fg_pct), color = "firebrick", shape = 4, size = 2.5, stroke = 1.2) +
   labs(
     title = "Raw clutch FG% vs. posterior estimate",
@@ -366,8 +369,8 @@ definition-dependent; if it's stable, the story is robust.
 run_analysis <- function(shots_df, secs_left, margin_cap, label) {
   tmp <- shots_df %>%
     mutate(
-      secs_left_period = clock_minutes * 60 + clock_seconds,
-      late_game = (period >= 2) & (secs_left_period <= secs_left),
+      secs_left_period = start_period_seconds_remaining,
+      late_game = (period_number >= 2) & (secs_left_period <= secs_left),
       margin = abs(home_score - away_score),
       is_clutch = late_game & (margin <= margin_cap)
     ) %>%
