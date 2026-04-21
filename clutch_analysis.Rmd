@@ -1,15 +1,10 @@
 ---
 title: "Is Clutch Real? A Bayesian Look at NCAA Tournament Shooting"
-author: "Your Name"
+author: "Jeffrey Yang"
 date: "`r Sys.Date()`"
 output:
-  html_document:
-    theme: flatly
-    toc: true
-    toc_float: true
-    code_folding: show
-    fig_width: 8
-    fig_height: 5
+  pdf_document:
+    latex_engine: xelatex
 ---
 
 ```{r setup, include=FALSE}
@@ -31,10 +26,7 @@ is shrunk toward a prior fit to non-clutch tournament shooting (empirical Bayes)
 The gap between raw clutch FG% and the posterior mean tells us how much the data
 moved our belief off the prior.
 
-**Finding.** (Fill in after running — but expect: most apparent clutch performance
-is indistinguishable from noise at tournament sample sizes. A player needs
-roughly [X] clutch attempts before the posterior meaningfully separates from
-the prior.)
+**Finding.** Most apparent clutch performance is indistinguishable from noise at tournament sample sizes.
 
 ---
 
